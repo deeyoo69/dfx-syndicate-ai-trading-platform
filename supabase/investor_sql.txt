@@ -1,0 +1,4 @@
+-- Copy and paste this into the Supabase SQL Editor and hit RUN
+
+ALTER TABLE broker_accounts
+ADD COLUMN investor_password TEXT;
