@@ -8,14 +8,23 @@ from typing import Any, Dict, Optional
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+import MetaTrader5 as mt5
 from app.core.config import settings
 from app.signal_engine.signal_decision import SignalDecision
 from app.signal_engine.foolfx_primary_engine import foolfx_primary_engine
 from app.signal_engine.signal_cache import signal_level_cache
+from app.signal_engine.magic_numbers import resolve_strategy_magic
 from app.services.analysis_service import analysis_service
 from app.services.broker.meta_api import mt5_broker
 from app.services.strategy_matrix import get_config, normalize_symbol
-from app.services.analysis_service import TIMEFRAME_MAP
+
+TIMEFRAME_MAP = {
+    "M1": mt5.TIMEFRAME_M1,
+    "M5": mt5.TIMEFRAME_M5,
+    "M15": mt5.TIMEFRAME_M15,
+    "H1": mt5.TIMEFRAME_H1,
+    "H4": mt5.TIMEFRAME_H4,
+}
 
 logger = logging.getLogger("app.signal_engine.router")
 
@@ -200,7 +209,7 @@ class SignalEngineRouter:
                     bias_tf = TIMEFRAME_MAP[cfg.tf_bias]
                     zone_tf = TIMEFRAME_MAP[cfg.tf_zone]
                     trigger_tf = TIMEFRAME_MAP[cfg.tf_trigger]
-                    magic_number = int(cfg.magic)
+                    magic_number = resolve_strategy_magic(symbol_key, strategy)
 
                     bias_rates = await asyncio.wait_for(mt5_broker.get_ohlc(symbol, bias_tf, 120), timeout=2.0)
                     zone_rates = await asyncio.wait_for(mt5_broker.get_ohlc(symbol, zone_tf, max(60, cfg.ob_lookback + 10)), timeout=2.0)

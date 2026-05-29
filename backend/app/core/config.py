@@ -28,6 +28,14 @@ class Settings(BaseSettings):
     REQUIRE_MANUAL_ARM: bool = True
     LOT_SIZE: float = 1.0
 
+    SIGNAL_ENGINE_MODE: str = "foolfx_primary"
+    ALLOW_FOOLFX_PRIMARY_EXECUTION: bool = False
+
+    @property
+    def signal_engine_mode_normalized(self) -> str:
+        value = str(self.SIGNAL_ENGINE_MODE or "").strip().lower()
+        return value if value in {"foolfx_primary", "dfx_legacy"} else "foolfx_primary"
+
     @property
     def effective_database_url(self) -> str:
         return (

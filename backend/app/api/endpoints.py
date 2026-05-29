@@ -82,10 +82,10 @@ def utc_now_iso() -> str:
 async def build_live_payload(counter: int, strategy: Optional[str] = None, db: Optional[AsyncSession] = None) -> dict[str, Any]:
     symbols = ["XAUUSD", "BTCUSD"]
     symbol = symbols[counter % len(symbols)]
-    
+
     strat = strategy or "intraday"
     analysis = await analysis_service.analyze_symbol(symbol, strategy=strat, db=db)
-    
+
     # Include locked signal levels (SL/TP/TP2/entry) so frontend shows SAME values as MT5
     payload = {
         "id": f"{symbol.lower()}_{strat}",
@@ -105,7 +105,7 @@ async def build_live_payload(counter: int, strategy: Optional[str] = None, db: O
         "headline": f"{symbol} ({strat.title()}): Real-time analysis suggests {analysis['bias']} with {analysis['confidence']}% confidence.",
         "updatedAt": utc_now_iso(),
     }
-    
+
     # Add locked signal levels if available (from analysis_service when signal is locked)
     if analysis.get("sl") is not None:
         payload["sl"] = analysis["sl"]
@@ -119,7 +119,7 @@ async def build_live_payload(counter: int, strategy: Optional[str] = None, db: O
         payload["rr"] = analysis["rr"]
     if analysis.get("is_locked"):
         payload["is_locked"] = True
-    
+
     return payload
 
 def trade_pnl_value(trade: Any) -> float:
@@ -277,17 +277,63 @@ def build_challenge_payload(account: dict[str, Any], trade_snapshot: dict[str, A
 async def health() -> dict[str, Any]:
     return {
         "status": "ok",
-        "service": "dfx-syndicate-engine",
-        "project": settings.PROJECT_NAME,
-        "time": utc_now_iso(),
-        "connections": len(manager.active_connections),
+        "timestamp": utc_now_iso(),
+    }
+
+@router.get("/system-status")
+async def system_status(db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    # mt5_connected
+    mt5_connected = False
+    try:
+        mt5_connected = bool(await mt5_broker._ensure_initialized())
+    except Exception:
+        pass
+
+    # supabase_connected
+    supabase_connected = False
+    try:
+        from sqlalchemy import text
+        res = await db.execute(text("SELECT 1"))
+        if res is not None:
+            supabase_connected = True
+    except Exception:
+        pass
+
+    # active_positions (read-only count)
+    active_positions = 0
+    try:
+        if mt5_connected:
+            positions = mt5.positions_get()
+            if positions is not None:
+                active_positions = len(positions)
+    except Exception:
+        pass
+
+    # pending_orders (read-only count)
+    pending_orders = 0
+    try:
+        if mt5_connected:
+            orders = mt5.orders_get()
+            if orders is not None:
+                pending_orders = len(orders)
+    except Exception:
+        pass
+
+    return {
+        "mt5_connected": mt5_connected,
+        "supabase_connected": supabase_connected,
+        "active_positions": active_positions,
+        "pending_orders": pending_orders,
+        "engine_mode": settings.SIGNAL_ENGINE_MODE,
+        "allow_foolfx_primary_execution": settings.ALLOW_FOOLFX_PRIMARY_EXECUTION,
+        "timestamp": utc_now_iso(),
     }
 
 @router.get("/signals")
 async def get_signals(strategy: Optional[str] = Query(None), db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
     items = []
     strategies = [strategy] if strategy else ["scalping", "intraday", "swing"]
-    
+
     for strat in strategies:
         for index, s in enumerate(MOCK_SIGNALS):
             if s.get("market") != "POLYMARKET":
@@ -323,17 +369,17 @@ async def get_backtest_summary() -> dict[str, Any]:
 async def get_journal(db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
     from sqlalchemy import select, or_
     from app.models.trade import Trade, TradeStatus
-    
+
     stmt = select(Trade).where(
         or_(Trade.status == TradeStatus.CLOSED, Trade.status == TradeStatus.OPEN)
     ).order_by(Trade.updated_at.desc())
     result = await db.execute(stmt)
     trades = result.scalars().all()
-    
+
     items = []
     for t in trades:
         is_open = t.status == TradeStatus.OPEN
-        
+
         # Display status: Use stored exit_reason directly
         # CLEAN: Just "HIT TP1", "HIT TP2", "SL HIT", "REVERSAL EXIT", or "RUNNING"
         if is_open:
@@ -346,7 +392,7 @@ async def get_journal(db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
             is_win = (t.direction == "BUY" and ep >= t.entry_price) or \
                      (t.direction == "SELL" and ep <= t.entry_price)
             display_status = "HIT TP1" if is_win else "SL HIT"
-            
+
         # AI note based on direction
         ai_note = "M15 Reclaim + M5 Demand Zone entry." if t.direction == "BUY" else "M15 Sweep + M5 Supply Zone entry."
 
@@ -383,12 +429,12 @@ async def get_calendar_stats(db: AsyncSession = Depends(get_db)) -> dict[str, An
     trades = result.scalars().all()
 
     daily_pnl = {}
-    
+
     for t in trades:
         date_str = t.updated_at.strftime("%Y-%m-%d")
         if date_str not in daily_pnl:
             daily_pnl[date_str] = {"pnl": 0.0, "trades": 0}
-            
+
         # Determine PnL
         if t.pnl is not None:
             pnl = t.pnl
@@ -399,7 +445,7 @@ async def get_calendar_stats(db: AsyncSession = Depends(get_db)) -> dict[str, An
             # Simulated PnL for demo purposes if not available
             # Assume risk is 1%, reward is 2%. On a 100k account, risk is 1000, reward is 2000.
             pnl = 2000.0 if is_win else -1000.0
-            
+
         daily_pnl[date_str]["pnl"] += pnl
         daily_pnl[date_str]["trades"] += 1
 
@@ -418,7 +464,7 @@ async def get_calendar_stats(db: AsyncSession = Depends(get_db)) -> dict[str, An
 async def get_prop_firm_stats(db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
     from sqlalchemy import select
     from app.models.trade import Trade, TradeStatus
-    
+
     stmt = select(Trade).where(Trade.status == TradeStatus.CLOSED).order_by(Trade.updated_at.asc())
     result = await db.execute(stmt)
     trades = result.scalars().all()
@@ -426,15 +472,15 @@ async def get_prop_firm_stats(db: AsyncSession = Depends(get_db)) -> dict[str, A
     initial_balance = 100000.0
     current_equity = initial_balance
     equity_curve = [{"date": "Start", "equity": initial_balance}]
-    
+
     wins = 0
     losses = 0
     gross_profit = 0.0
     gross_loss = 0.0
-    
+
     for t in trades:
         date_str = t.updated_at.strftime("%Y-%m-%d")
-        
+
         # Determine PnL
         if t.pnl is not None:
             pnl = t.pnl
@@ -444,14 +490,14 @@ async def get_prop_firm_stats(db: AsyncSession = Depends(get_db)) -> dict[str, A
                      (t.direction == "SELL" and ep <= t.entry_price)
             # Simulated PnL
             pnl = 2000.0 if is_win else -1000.0
-            
+
         current_equity += pnl
-        
+
         if len(equity_curve) > 0 and equity_curve[-1]["date"] == date_str:
             equity_curve[-1]["equity"] = round(current_equity, 2)
         else:
             equity_curve.append({"date": date_str, "equity": round(current_equity, 2)})
-            
+
         if pnl > 0:
             wins += 1
             gross_profit += pnl
@@ -812,7 +858,7 @@ async def websocket_live(websocket: WebSocket, token: str | None = Query(default
                 message = await asyncio.wait_for(websocket.receive_text(), timeout=10.0)
                 await manager.send_personal({"type": "client.echo", "message": message, "time": utc_now_iso()}, websocket)
             except asyncio.TimeoutError:
-                # For websocket, we need a session. 
+                # For websocket, we need a session.
                 # Since it's a long running loop, we should create a session per check if needed,
                 # or just use the global engine.
                 from app.core.database import AsyncSessionLocal

@@ -22,6 +22,9 @@ from app.models.trade import Trade, TradeStatus, MarketType, Signal
 from app.services.broker.meta_api import mt5_broker
 from app.services.execution_engine import execution_engine
 from app.services.analysis_service import analysis_service
+from app.signal_engine.magic_numbers import resolve_strategy_magic, resolve_strategy_from_magic
+from app.signal_engine.signal_cache import signal_level_cache
+from app.services.directional_guard import check_directional_conflict
 
 print("DEBUG: All TradeManager services loaded.")
 sys.stdout.flush()
@@ -33,7 +36,7 @@ class TradeManager:
     """
     Background worker that runs 24/7 inside the FastAPI lifespan.
     Monitors trades, applies SL+/BE, and executes locked signals.
-    
+
     CRITICAL RULES:
     1. ONE trade per symbol max. If OPEN trade exists, no new signal, no execution.
     2. Signal LOCKED until SL or TP is hit. No bias flip while running.
@@ -55,7 +58,7 @@ class TradeManager:
         self.signal_retry_counts = {}
         # ANTI-SPAM: Per-symbol execution lock
         self._executing_symbols: set = set()
-        
+
         self.risk_settings_file = "risk_settings.json"
         self.risk_settings = self._load_risk_settings()
         self._daily_anchor_date = datetime.now().date()
@@ -116,10 +119,10 @@ class TradeManager:
                 self.risk_settings[key] = bool(value)
             elif key == "allowed_risk_levels":
                 self.risk_settings[key] = list(value)
-        
+
         if "lot_size" in self.risk_settings:
             self.lot_size = self.risk_settings["lot_size"]
-            
+
         self._save_risk_settings()
         return self.get_risk_settings()
 
@@ -225,11 +228,10 @@ class TradeManager:
             logger.warning("[SELF-HEALING] Active signal scan skipped: %s", exc)
             return
 
-        magic_map = {"scalping": 123401, "intraday": 123402, "swing": 123403}
         for active_sig in active_signals:
             strategy = self._normalize_strategy(active_sig.strategy)
             symbol = active_sig.symbol
-            target_magic = magic_map.get(strategy)
+            target_magic = resolve_strategy_magic(symbol, strategy)
 
             has_mt5_pos = False
             if mt5_positions and target_magic is not None:
@@ -292,7 +294,7 @@ class TradeManager:
         """Compute SL/TP/TP2 using strategy-specific swing structures and volatility."""
         is_btc = "BTC" in symbol.upper()
         strategy = strategy.lower()
-        
+
         # ATR percentages based on Asset and Strategy
         if strategy == "scalping":
             atr_pct = 0.004 if is_btc else 0.001
@@ -303,13 +305,13 @@ class TradeManager:
         else:  # intraday
             atr_pct = 0.015 if is_btc else 0.0035
             tf = mt5.TIMEFRAME_M15
-            
+
         atr = price * atr_pct
-        
+
         rates = await mt5_broker.get_ohlc(symbol, tf, 30)
         swing_high = price + atr * 2.0
         swing_low = price - atr * 2.0
-        
+
         if rates:
             highs = [r[2] for r in rates]
             lows = [r[3] for r in rates]
@@ -385,10 +387,9 @@ class TradeManager:
         for active_sig in active_signals:
             strategy = active_sig.strategy
             symbol = active_sig.symbol
-            
-            magic_map = {"scalping": 123401, "intraday": 123402, "swing": 123403}
-            target_magic = magic_map.get(strategy)
-            
+
+            target_magic = resolve_strategy_magic(symbol, strategy)
+
             # Check if there is any active MT5 position for this symbol and strategy magic number
             has_mt5_pos = False
             if mt5_positions:
@@ -398,13 +399,13 @@ class TradeManager:
                     if pos_base == sig_base and getattr(pos, "magic", 0) == target_magic:
                         has_mt5_pos = True
                         break
-                        
+
             # Check if there is any open DB trade for this symbol and strategy
             has_db_trade = any(
-                self._base_symbol(t.symbol) == self._base_symbol(symbol) and t.strategy == strategy 
+                self._base_symbol(t.symbol) == self._base_symbol(symbol) and t.strategy == strategy
                 for t in db_trades
             )
-            
+
             if not has_mt5_pos and not has_db_trade:
                 signal_age = (datetime.now() - active_sig.created_at).total_seconds() if active_sig.created_at else 999
                 if signal_age > 45:  # Unlock if stale for more 45 seconds
@@ -419,15 +420,10 @@ class TradeManager:
             if not existing:
                 print(f"[SYNC] Orphan position found (Ticket {ticket}). Adopting into DB...")
                 direction = "BUY" if pos.type == mt5.POSITION_TYPE_BUY else "SELL"
-                
+
                 # Determine strategy from MT5 Magic Number
                 magic_num = getattr(pos, "magic", 0)
-                if magic_num == 123401:
-                    pos_strategy = "scalping"
-                elif magic_num == 123403:
-                    pos_strategy = "swing"
-                else:
-                    pos_strategy = "intraday"
+                pos_strategy = resolve_strategy_from_magic(pos.symbol, magic_num)
 
                 new_trade = Trade(
                     market_type=MarketType.FOREX,
@@ -436,7 +432,7 @@ class TradeManager:
                     size=pos.volume, status=TradeStatus.OPEN, external_id=ticket
                 )
                 db.add(new_trade)
-                
+
                 # --- AUTO-LOCK SIGNAL FOR WEB AI ---
                 base_symbol = self._base_symbol(pos.symbol)
                 # Clear old signals for this strategy
@@ -452,7 +448,7 @@ class TradeManager:
                     reasoning=f"[ADOPTED] {pos_strategy.upper()} position {ticket} detected in MT5. Locking dashboard."
                 )
                 db.add(shadow_sig)
-                
+
                 await db.commit()
                 db_trades.append(new_trade)
                 print(f"[SYNC] Dashboard LOCKED for {base_symbol} {pos_strategy.upper()} (Adopted from MT5)")
@@ -473,16 +469,20 @@ class TradeManager:
         for trade in db_trades:
             if not trade.external_id:
                 continue
-            
+
             trade_strategy = getattr(trade, "strategy", "intraday") or "intraday"
-            
+
             if trade.external_id not in mt5_tickets:
                 # ---- TRADE CLOSED ----
                 print(f"[{trade.symbol}] ({trade_strategy}) Position {trade.external_id} no longer in MT5. Closing in DB...")
-                
+
                 trade.status = TradeStatus.CLOSED
                 trade.updated_at = datetime.now()
-                
+
+                # Clear Signal Cache on Close
+                closed_magic = resolve_strategy_magic(trade.symbol, trade_strategy)
+                signal_level_cache.clear(trade.symbol, trade_strategy, closed_magic, reason="position_closed_detected")
+
                 # Cooldown per symbol + strategy
                 strategy_key = f"{trade.symbol}_{trade_strategy}".upper()
                 self.symbol_cooldowns[strategy_key] = datetime.now()
@@ -494,10 +494,10 @@ class TradeManager:
                     trade.exit_price = await self._get_current_price(trade.symbol)
 
                 ep = trade.exit_price or 0.0
-                
+
                 # --- ACCURATE JOURNALING ---
                 tolerance = trade.entry_price * 0.003
-                
+
                 if trade.take_profit_2 and abs(ep - trade.take_profit_2) < tolerance:
                     trade.exit_reason = "HIT TP2"
                     self.daily_stats["tp_hits"] += 1
@@ -541,7 +541,7 @@ class TradeManager:
                     progress = current_dist / total_dist
                     is_profit = (trade.direction == "BUY" and curr_price > trade.entry_price) or \
                                 (trade.direction == "SELL" and curr_price < trade.entry_price)
-                    
+
                     if is_profit and progress > 0.5:
                         is_sl_at_orig = (trade.direction == "BUY" and (trade.stop_loss or 0) < trade.entry_price) or \
                                         (trade.direction == "SELL" and (trade.stop_loss or 0) > trade.entry_price)
@@ -576,13 +576,13 @@ class TradeManager:
                 c = [r[4] for r in rates]
                 sh, slw = self._get_smc_swing_levels(h, l)
                 sweep = self._detect_liquidity_sweep(h, l, c, sh, slw)
-                
+
                 should_exit_smc = (trade.direction == "BUY" and sweep["swept_high"]) or \
                                   (trade.direction == "SELL" and sweep["swept_low"])
-                
+
                 if should_exit_smc:
                     logger.warning(f"[LIQUIDITY EXIT] REVERSAL DETECTED for {trade.symbol} ({trade_strategy}). SL+ (BE).")
-                    
+
                     if (trade.direction == "BUY" and curr_price > trade.entry_price) or \
                        (trade.direction == "SELL" and curr_price < trade.entry_price):
                         # In profit -> move SL to Break Even
@@ -608,7 +608,6 @@ class TradeManager:
                         close_type = mt5.ORDER_TYPE_SELL if trade.direction == "BUY" else mt5.ORDER_TYPE_BUY
                         tick = mt5.symbol_info_tick(pos.symbol)
                         if tick:
-                            magic_map = {"scalping": 123401, "intraday": 123402, "swing": 123403}
                             close_req = {
                                 "action": mt5.TRADE_ACTION_DEAL,
                                 "symbol": pos.symbol,
@@ -617,7 +616,7 @@ class TradeManager:
                                 "position": pos.ticket,
                                 "price": tick.bid if trade.direction == "BUY" else tick.ask,
                                 "deviation": 20,
-                                "magic": magic_map.get(trade_strategy, 123402),
+                                "magic": resolve_strategy_magic(pos.symbol, trade_strategy),
                                 "comment": "SMC Reversal Exit",
                                 "type_time": mt5.ORDER_TIME_GTC,
                                 "type_filling": mt5.ORDER_FILLING_FOK,
@@ -640,7 +639,7 @@ class TradeManager:
     async def _check_and_execute_signals(self, db: AsyncSession):
         symbols = ["XAUUSD", "BTCUSD"]
         strategies = ["scalping", "intraday", "swing"]
-        
+
         for symbol in symbols:
             target_symbol = await mt5_broker._find_symbol(symbol)
             if not target_symbol:
@@ -652,7 +651,7 @@ class TradeManager:
             # ---- CHECK GLOBAL ACTIVE POSITIONS FOR THE SYMBOL ----
             # Get open positions in MT5 directly
             mt5_positions = mt5.positions_get(symbol=target_symbol) or []
-            
+
             # Get open trades in local DB directly
             check_open = select(Trade).where(
                 Trade.symbol.like(f"%{base_sym}%"),
@@ -732,7 +731,7 @@ class TradeManager:
                     db.add(new_sig)
                     await db.commit()
                     logger.info(f"[SIGNAL LOCK] Locked new {strategy.upper()} {bias} setup for {symbol} | SL: {dynamic['sl']} | TP: {dynamic['tp']} | Zone: {dynamic['entry_low']} - {dynamic['entry_high']}")
-                    
+
                     sl_price = dynamic["sl"]
                     tp_price = dynamic["tp"]
                     entry_low = dynamic["entry_low"]
@@ -742,7 +741,7 @@ class TradeManager:
                     tp_price = analysis.get("tp")
                     if not sl_price or not tp_price:
                         continue
-                        
+
                     entry_zone = analysis.get("entry_zone")
                     entry_low, entry_high = None, None
                     if entry_zone:
@@ -772,9 +771,37 @@ class TradeManager:
                     continue
 
                 # ---- EXECUTION DECISION ----
-                # STRICT NO-HEDGING RULE: If another strategy has an open trade on this symbol, SKIP execution
-                if has_active_position:
-                    # We still run analysis to show the live bias/signal card, but we SKIP executing the trade
+                # directional guard check passing strategy + magic_number
+                open_positions_for_guard = []
+                for pos in mt5_positions:
+                    open_positions_for_guard.append({
+                        "symbol": pos.symbol,
+                        "strategy": resolve_strategy_from_magic(pos.symbol, getattr(pos, "magic", 0)),
+                        "magic_number": getattr(pos, "magic", 0),
+                        "side": "BUY" if pos.type == mt5.POSITION_TYPE_BUY else "SELL",
+                    })
+                for t in open_db_trades:
+                    if t.external_id and any(str(pos.ticket) == str(t.external_id) for pos in mt5_positions):
+                        continue
+                    t_magic = resolve_strategy_magic(t.symbol, t.strategy)
+                    open_positions_for_guard.append({
+                        "symbol": t.symbol,
+                        "strategy": t.strategy,
+                        "magic_number": t_magic,
+                        "side": t.direction,
+                    })
+
+                magic_number = resolve_strategy_magic(symbol, strategy)
+                guard_res = check_directional_conflict(
+                    symbol=symbol,
+                    side=bias,
+                    confluence_score=confidence,
+                    open_positions=open_positions_for_guard,
+                    strategy=strategy,
+                    magic_number=magic_number,
+                )
+                if not guard_res.get("allowed", False):
+                    # Skip execution if guard blocks it
                     continue
 
                 limit_hit, limit_meta = await self._daily_loss_limit_hit()
@@ -796,9 +823,9 @@ class TradeManager:
                             order_amount = risk_volume
 
                     print(f"[AUTOPILOT] EXECUTING {symbol} {strategy.upper()} {bias} at {curr_price} | SL: {sl_price} | TP: {tp_price}")
-                    
+
                     self.last_execution_times[strategy_key] = datetime.now()
-                    
+
                     res = await execution_engine.execute_signal(
                         db=db,
                         symbol=symbol,
@@ -808,12 +835,12 @@ class TradeManager:
                         tp=tp_price,
                         strategy=strategy
                     )
-                    
+
                     sig_id = f"{symbol}_{strategy}_{bias}_{datetime.now().strftime('%Y%m%d_%H%M')}"
                     if res.get("ok"):
                         logger.info(f"[AUTOPILOT] SUCCESS: {symbol} {strategy.upper()} {bias} trade opened!")
                         self._save_history(sig_id)
-                        
+
                         # Update the trade record with TP2
                         trade_id = res.get("trade_id")
                         if trade_id:
@@ -846,16 +873,16 @@ class TradeManager:
                 async with AsyncSessionLocal() as session:
                     # ALWAYS sync trades from MT5 to DB (adopt positions, detect SL/TP hits, close stale DB trades)
                     await self._process_trades(session)
-                    
+
                     if self.autopilot_enabled:
                         print(f"[{datetime.now().strftime('%H:%M:%S')}] AI Scanning Market...")
                         await self._check_and_execute_signals(session)
-                
+
             except Exception as e:
                 print(f"[ERROR] [TRADE MANAGER] {type(e).__name__}: {e}")
                 import traceback
                 traceback.print_exc()
-            
+
             await asyncio.sleep(5)
 
 trade_manager = TradeManager()

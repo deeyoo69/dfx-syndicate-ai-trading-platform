@@ -349,7 +349,11 @@ class FoolfxPrimaryEngine:
         if action == "WAIT":
             return self._wait(symbol, strategy, "WAIT: FOOLFX setup incomplete - " + "; ".join(filter(None, reasons)), created, timeframe_context, bias_smc, exec_smc, sweep, score)
 
-        risk = self.risk.calculate(symbol, strategy, action, float(current_price), float(support), float(resistance), float(atr))
+        # PHASE 2C CRITICAL FIX: entry/SL/TP levels must be locked from the last
+        # completed candle close, NOT from a live tick (current_price).
+        # current_price is used only for market context (proximity, ATR fallback above).
+        completed_close = float(trigger_closes[-2])
+        risk = self.risk.calculate(symbol, strategy, action, completed_close, float(support), float(resistance), float(atr))
         if not risk.get("valid"):
             return self._wait(symbol, strategy, f"WAIT: {risk.get('reason')} - " + "; ".join(filter(None, reasons)), created, timeframe_context, bias_smc, exec_smc, sweep, score)
 
