@@ -30,6 +30,10 @@ class Settings(BaseSettings):
 
     SIGNAL_ENGINE_MODE: str = "foolfx_primary"
     ALLOW_FOOLFX_PRIMARY_EXECUTION: bool = False
+    MT5_ORDER_SEND_ENABLED: bool = False
+    BACKEND_TRADING_ENABLED: bool = False
+    ALLOW_REAL_ORDER_SEND: bool = False
+
 
     @property
     def signal_engine_mode_normalized(self) -> str:

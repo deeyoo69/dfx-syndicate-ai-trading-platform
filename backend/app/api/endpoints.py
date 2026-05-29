@@ -326,6 +326,10 @@ async def system_status(db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
         "pending_orders": pending_orders,
         "engine_mode": settings.SIGNAL_ENGINE_MODE,
         "allow_foolfx_primary_execution": settings.ALLOW_FOOLFX_PRIMARY_EXECUTION,
+        "mt5_order_send_enabled": settings.MT5_ORDER_SEND_ENABLED,
+        "backend_trading_enabled": settings.BACKEND_TRADING_ENABLED,
+        "allow_real_order_send": settings.ALLOW_REAL_ORDER_SEND,
+        "signal_engine_mode": settings.SIGNAL_ENGINE_MODE,
         "timestamp": utc_now_iso(),
     }
 
@@ -793,11 +797,33 @@ async def manual_override(payload: ManualOverrideRequest) -> dict[str, Any]:
 
 @router.post("/trade/execute")
 async def execute_trade(payload: TradeExecutionRequest, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    # --- SAFETY KILL SWITCH: block unless ALL flags are true ---
+    _trading_enabled = getattr(settings, "BACKEND_TRADING_ENABLED", False)
+    _order_send_enabled = getattr(settings, "MT5_ORDER_SEND_ENABLED", False)
+    _real_order_allowed = getattr(settings, "ALLOW_REAL_ORDER_SEND", False)
+    _all_flags_ok = _trading_enabled and _order_send_enabled and _real_order_allowed
+
+    # Additional gate for foolfx_primary engine mode
+    _engine_mode = str(getattr(settings, "SIGNAL_ENGINE_MODE", "foolfx_primary")).strip().lower()
+    if _engine_mode == "foolfx_primary":
+        _foolfx_allowed = getattr(settings, "ALLOW_FOOLFX_PRIMARY_EXECUTION", False)
+        _all_flags_ok = _all_flags_ok and _foolfx_allowed
+
+    if not _all_flags_ok:
+        _blocked_by = []
+        if not _trading_enabled: _blocked_by.append("BACKEND_TRADING_ENABLED")
+        if not _order_send_enabled: _blocked_by.append("MT5_ORDER_SEND_ENABLED")
+        if not _real_order_allowed: _blocked_by.append("ALLOW_REAL_ORDER_SEND")
+        if _engine_mode == "foolfx_primary" and not getattr(settings, "ALLOW_FOOLFX_PRIMARY_EXECUTION", False):
+            _blocked_by.append("ALLOW_FOOLFX_PRIMARY_EXECUTION")
+        logger.warning(f"[SAFETY KILLED] execute_trade blocked. Blocked by: {' | '.join(_blocked_by)}")
+        return {"ok": False, "status": "blocked", "message": f"Trading blocked by kill switch. Disabled flags: {', '.join(_blocked_by)}"}
+
     result = await execution_engine.execute_signal(
         db=db, symbol=payload.symbol, side=payload.side, amount=payload.amount,
         price=payload.price, sl=payload.sl, tp=payload.tp, strategy=payload.strategy
     )
-    if result["ok"]:
+    if result.get("ok"):
         await manager.broadcast({"type": "trade.executed", "symbol": payload.symbol, "side": payload.side, "strategy": payload.strategy, "result": result})
     return result
 

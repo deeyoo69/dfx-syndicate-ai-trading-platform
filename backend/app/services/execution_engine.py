@@ -60,7 +60,32 @@ class ExecutionEngine:
             broker = self.polymarket_broker
             is_limit = True # Polymarket is CLOB limit order driven
             
-        # 2. Broker Execution
+        # --- SAFETY KILL SWITCH: block unless ALL flags are true ---
+        from app.core.config import settings
+        _trading_enabled = getattr(settings, "BACKEND_TRADING_ENABLED", False)
+        _order_send_enabled = getattr(settings, "MT5_ORDER_SEND_ENABLED", False)
+        _real_order_allowed = getattr(settings, "ALLOW_REAL_ORDER_SEND", False)
+        _all_flags_ok = _trading_enabled and _order_send_enabled and _real_order_allowed
+
+        # Additional gate for foolfx_primary engine mode
+        _engine_mode = str(getattr(settings, "SIGNAL_ENGINE_MODE", "foolfx_primary")).strip().lower()
+        if _engine_mode == "foolfx_primary":
+            _foolfx_allowed = getattr(settings, "ALLOW_FOOLFX_PRIMARY_EXECUTION", False)
+            _all_flags_ok = _all_flags_ok and _foolfx_allowed
+
+        if not _all_flags_ok:
+            _blocked_by = []
+            if not _trading_enabled: _blocked_by.append("BACKEND_TRADING_ENABLED")
+            if not _order_send_enabled: _blocked_by.append("MT5_ORDER_SEND_ENABLED")
+            if not _real_order_allowed: _blocked_by.append("ALLOW_REAL_ORDER_SEND")
+            if _engine_mode == "foolfx_primary" and not getattr(settings, "ALLOW_FOOLFX_PRIMARY_EXECUTION", False):
+                _blocked_by.append("ALLOW_FOOLFX_PRIMARY_EXECUTION")
+            logger.warning(
+                f"[SAFETY KILLED] execution_engine.execute_signal blocked. "
+                f"Blocked by: {' | '.join(_blocked_by)}"
+            )
+            return {"status": "error", "message": f"Trading blocked by kill switch. Disabled flags: {', '.join(_blocked_by)}", "ok": False}
+
         try:
             exchange_response = await broker.place_order(
                 symbol=symbol,

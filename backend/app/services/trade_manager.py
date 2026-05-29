@@ -19,7 +19,7 @@ sys.stdout.flush()
 
 from app.core.database import AsyncSessionLocal
 from app.models.trade import Trade, TradeStatus, MarketType, Signal
-from app.services.broker.meta_api import mt5_broker
+from app.services.broker.meta_api import mt5_broker, safe_mt5_order_send
 from app.services.execution_engine import execution_engine
 from app.services.analysis_service import analysis_service
 from app.signal_engine.magic_numbers import resolve_strategy_magic, resolve_strategy_from_magic
@@ -554,7 +554,7 @@ class TradeManager:
                                 "sl": float(trade.stop_loss),
                                 "tp": float(trade.take_profit),
                             }
-                            mt5.order_send(request)
+                            safe_mt5_order_send(request, "break_even")
                             logger.info(f"[AUTOPILOT] SL moved to Break-Even for {trade.symbol} ({trade_strategy})")
                             await self._send_notification({
                                 "id": f"{trade.symbol}_{trade_strategy}",
@@ -594,7 +594,7 @@ class TradeManager:
                             "sl": float(trade.stop_loss),
                             "tp": float(trade.take_profit),
                         }
-                        mt5.order_send(modify_req)
+                        safe_mt5_order_send(modify_req, "reversal_be")
                         logger.info(f"[AUTOPILOT] Reversal -> SL moved to Break-Even for {trade.symbol} ({trade_strategy})")
                         await self._send_notification({
                             "id": f"{trade.symbol}_{trade_strategy}",
@@ -621,7 +621,7 @@ class TradeManager:
                                 "type_time": mt5.ORDER_TIME_GTC,
                                 "type_filling": mt5.ORDER_FILLING_FOK,
                             }
-                            mt5.order_send(close_req)
+                            safe_mt5_order_send(close_req, "reversal_close")
                             await self._send_notification({
                                 "id": f"{trade.symbol}_{trade_strategy}",
                                 "headline": f"🚨 SMC Reversal Exit: Closed {trade.symbol} ({trade_strategy.upper()}) in loss zone to protect capital",
@@ -637,6 +637,9 @@ class TradeManager:
     # CHECK & EXECUTE SIGNALS (Signal Lock + MT5 Execution)
     # =========================================================================
     async def _check_and_execute_signals(self, db: AsyncSession):
+        from app.core.config import settings
+        if not getattr(settings, "BACKEND_TRADING_ENABLED", False):
+            return
         symbols = ["XAUUSD", "BTCUSD"]
         strategies = ["scalping", "intraday", "swing"]
 
